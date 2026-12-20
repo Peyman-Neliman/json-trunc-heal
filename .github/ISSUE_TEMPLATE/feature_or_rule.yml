@@ -1,0 +1,16 @@
+name: Repair Rule or Feature Request
+description: Propose a new deterministic repair rule or CLI/library feature
+labels: ["enhancement", "triage"]
+body:
+  - type: textarea
+    id: details
+    attributes:
+      label: Repair rule or feature details
+      description: Describe the real-world truncated/malformed LLM JSON failure mode, expected deterministic output, and why it cannot cause silent mis-parsing.
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Sanitized input/output example (optional)
+      render: text

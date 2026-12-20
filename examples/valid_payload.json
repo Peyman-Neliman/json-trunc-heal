@@ -1,0 +1,13 @@
+{
+  "service": "billing-api",
+  "healthy": true,
+  "items": [
+    {
+      "id": 1,
+      "tags": [
+        "p1",
+        "latency"
+      ]
+    }
+  ]
+}

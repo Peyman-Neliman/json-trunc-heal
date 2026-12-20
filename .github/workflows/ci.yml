@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Create isolated venv and install dev tools
+        shell: bash
+        run: |
+          python -m venv .ci-venv
+          if [ -d ".ci-venv/Scripts" ]; then
+            echo "$(pwd -W)/.ci-venv/Scripts" >> "$GITHUB_PATH"
+            VENV_PY=".ci-venv/Scripts/python.exe"
+          else
+            echo "$(pwd)/.ci-venv/bin" >> "$GITHUB_PATH"
+            VENV_PY=".ci-venv/bin/python"
+          fi
+          "$VENV_PY" -m pip install --upgrade pip
+          "$VENV_PY" -m pip uninstall -y setuptools || true
+          "$VENV_PY" -m pip install -e ".[dev]"
+
+      - name: Lint with ruff
+        run: ruff check src tests
+
+      - name: Verify formatting with ruff
+        run: ruff format --check src tests
+
+      - name: Type check with mypy --strict
+        run: mypy --strict src tests
+
+      - name: Run pytest with coverage gate (>=90%)
+        run: pytest --cov=src/json_trunc_heal --cov-report=term-missing --cov-fail-under=90
+
+      # json-trunc-heal has zero runtime dependencies; pip-audit's own transitive dependency
+      # filelock>=4.3.0 requires Python >=3.11, so audit dev toolchain on Python 3.11+.
+      - name: Dependency vulnerability audit (Python 3.11+)
+        if: matrix.python-version != '3.10'
+        run: pip-audit --local --skip-editable
+
+      - name: Smoke-test CLI on synthetic examples
+        shell: bash
+        run: |
+          json-trunc-heal --version
+          json-trunc-heal rules
+          json-trunc-heal heal examples/valid_payload.json --check --format table
+          json-trunc-heal heal examples/truncated_llm_output.txt --format table
+          json-trunc-heal heal examples/truncated_llm_output.txt --format report-json > smoke.json
+          python -c "import json, pathlib; d = json.loads(pathlib.Path('smoke.json').read_text(encoding='utf-8')); assert d['schema_version'] == '1.0' and d['ok'] is True and d['repair_count'] >= 5"
+          rm -f smoke.json

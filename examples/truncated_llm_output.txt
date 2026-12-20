@@ -1,0 +1,10 @@
+Sure! Here is the structured JSON response:
+
+```json
+{
+  // Auto-extracted incident summary
+  "service": "billing-api",
+  "healthy": True,
+  "items": [
+    {"id": 1, "tags": ["p1", "latency",]},
+    {"id": 2, "note": "Timeout after retrying upstream gatew
