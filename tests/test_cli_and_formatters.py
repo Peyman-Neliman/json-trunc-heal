@@ -161,3 +161,11 @@ def test_module_entrypoint_runs_cleanly() -> None:
     )
     assert proc.returncode == 0
     assert proc.stdout.strip() == f"json-trunc-heal {__version__}"
+
+
+def test_pathological_nesting_does_not_traceback() -> None:
+    from json_trunc_heal.healer import heal_json
+
+    result = heal_json("[" * 100_000)
+    assert result.ok is False
+    assert result.error is not None and "depth" in result.error.lower()

@@ -60,7 +60,12 @@ def _reject_constant(token: str) -> NoReturn:
 
 
 def _strict_json_loads(text: str) -> Any:
-    return json.loads(text, parse_constant=_reject_constant)
+    try:
+        return json.loads(text, parse_constant=_reject_constant)
+    except RecursionError:
+        # The stdlib decoder recurses per container; adversarial nesting (e.g. 100k '[')
+        # must surface as a clean, unrecoverable result instead of a traceback.
+        raise ValueError("Maximum container nesting depth exceeded.") from None
 
 
 def _peek_past_ws_and_comments(text: str, pos: int) -> int:

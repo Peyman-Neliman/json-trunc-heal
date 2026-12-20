@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 from json_trunc_heal.healer import heal_json, loads_healed
 from json_trunc_heal.models import (

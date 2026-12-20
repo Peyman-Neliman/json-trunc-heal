@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "json-trunc-heal"
-version = "0.1.0"
+version = "0.1.1"
 description = "Deterministic, zero-dependency Python CLI and library for repairing truncated or markdown-fenced LLM JSON outputs with structured repair reports."
 readme = "README.md"
 license = "MIT"

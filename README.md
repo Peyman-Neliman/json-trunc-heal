@@ -97,7 +97,7 @@ json-trunc-heal heal examples/truncated_llm_output.txt --format table
 
 <!-- verify-cli: heal examples/truncated_llm_output.txt --format table -->
 ```text
-json-trunc-heal v0.1.0 | source=examples/truncated_llm_output.txt | status=REPAIRED | repairs=9
+json-trunc-heal v0.1.1 | source=examples/truncated_llm_output.txt | status=REPAIRED | repairs=9
 ------------------------------------------------------------------------------
 RULE      OFFSET  ACTION
 ------------------------------------------------------------------------------
