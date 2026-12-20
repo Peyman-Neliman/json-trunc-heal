@@ -14,16 +14,16 @@ authors = [
   { name = "Peyman-Neliman" },
 ]
 keywords = [
-  "json",
+  "llm-json",
+  "truncated-json",
+  "structured-output",
   "json-repair",
   "llm",
-  "structured-output",
-  "truncated-json",
+  "json",
   "markdown-fences",
   "cli",
   "python",
   "developer-tools",
-  "parser",
 ]
 classifiers = [
   "Development Status :: 4 - Beta",
