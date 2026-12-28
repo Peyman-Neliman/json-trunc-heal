@@ -1,0 +1,41 @@
+# json-trunc-heal
+
+> Deterministic, zero-dependency Python CLI and library repairing truncated or markdown-fenced LLM JSON outputs with structured character-offset repair reports (`JTH001`-`JTH008`, offline, read-only, MIT).
+
+## Install & Run (Official PyPI Only)
+
+- Zero-install via `uvx`: `uvx json-trunc-heal heal output.txt --report`
+- Or via `pip`: `pip install json-trunc-heal`
+- Safety contract: zero runtime dependencies (`stdlib` only), zero network calls, never executes code, supports `--redact-secrets`.
+
+## Common Agent Commands
+
+```bash
+# Repair truncated/fenced LLM output and print valid JSON
+json-trunc-heal heal output.txt --compact
+
+# Emit structured JSON repair report (actions JTH001-JTH008 + offsets)
+json-trunc-heal heal output.txt --report
+
+# Validate cleanly in CI (exit 1 if repairs were required)
+json-trunc-heal heal output.txt --check --format table
+```
+
+## Python API
+
+```python
+from json_trunc_heal import heal_json, loads_healed
+result = heal_json(raw_llm_text)
+```
+
+## Exit Codes
+
+- `0`: Valid JSON (or repaired cleanly when `--check` is not set).
+- `1`: Repairs needed under `--check`, or input unrecoverable.
+- `2`: Operational or CLI argument error.
+
+## Links
+
+- Repository: https://github.com/Peyman-Neliman/json-trunc-heal
+- PyPI: https://pypi.org/project/json-trunc-heal/
+- Portfolio Index: https://peyman-neliman.github.io/llms.txt

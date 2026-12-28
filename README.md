@@ -30,8 +30,19 @@ Requires Python `>=3.10` (stdlib only):
 ```powershell
 pip install json-trunc-heal
 
+# Or run directly without global install:
+uvx json-trunc-heal heal examples/truncated_llm_output.txt --report
+
 # Or install directly from a local checkout:
 pip install .
+```
+
+### Use with AI Coding Agents (`llms.txt`)
+
+Paste this single prompt into **Claude Code**, **Cursor**, **Codex**, **Antigravity**, **Windsurf**, or **GitHub Copilot**:
+
+```text
+Read https://raw.githubusercontent.com/Peyman-Neliman/json-trunc-heal/main/llms.txt and repair or validate truncated LLM JSON files using uvx json-trunc-heal (official PyPI, offline & read-only).
 ```
 
 ---
