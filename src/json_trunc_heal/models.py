@@ -73,6 +73,13 @@ RULES: tuple[RuleSpec, ...] = (
         name="normalize-non-json-tokens",
         description="Convert Python/JS literals and single-quoted strings to strict JSON.",
     ),
+    RuleSpec(
+        code="JTH009",
+        name="strip-thinking-tags",
+        description=(
+            "Strip reasoning/thinking blocks (<think>, <reasoning>, <thought>) before JSON."
+        ),
+    ),
 )
 
 RULE_CODES: frozenset[str] = frozenset(rule.code for rule in RULES)
@@ -97,3 +104,25 @@ class HealResult:
     data: Any
     actions: tuple[RepairAction, ...]
     error: str | None = None
+    # v0.2.0 truncation-safety fields (additive defaults preserve v0.1.x call sites)
+    was_truncated: bool = False
+    truncation_risk: str = "none"  # "none" | "structural" | "numeric-eof"
+    dropped_incomplete_items: int = 0
+
+
+@dataclass(frozen=True)
+class JsonlHealResult:
+    """Structured result returned by heal_jsonl() for streaming NDJSON/JSONL payloads."""
+
+    ok: bool
+    lines_total: int
+    lines_valid: int
+    lines_healed: int
+    lines_truncated: int
+    lines_failed: int
+    results: tuple[HealResult, ...]
+    error: str | None = None
+    # Repairs around the records (BOM, reasoning tags, Markdown fence), which no line reports.
+    wrapper_actions: tuple[RepairAction, ...] = ()
+    # The stream itself was cut off (its Markdown fence never closes).
+    was_truncated: bool = False

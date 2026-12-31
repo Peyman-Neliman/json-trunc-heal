@@ -7,12 +7,24 @@ import re
 from dataclasses import dataclass
 from typing import Any, Literal, NoReturn
 
-from json_trunc_heal.models import HealError, HealResult, RepairAction
+from json_trunc_heal.models import HealError, HealResult, JsonlHealResult, RepairAction
 from json_trunc_heal.redactor import redact_text
 
 MAX_CONTAINER_DEPTH = 512
 
-_OPEN_FENCE_RE = re.compile(r"(?m)^[ \t]*(```+|~~~+)[ \t]*([A-Za-z0-9_+-]*)[ \t]*(?:\r?\n|$)")
+# The language and the blanks after it are optional together: two adjacent `[ \t]*` runs would
+# split a long run of blanks in every possible way (quadratic).
+_OPEN_FENCE_RE = re.compile(r"(?m)^[ \t]*(```+|~~~+)[ \t]*(?:([A-Za-z0-9_+-]+)[ \t]*)?(?:\r?\n|$)")
+# JSON Lines records end at a line break. U+2028, U+2029 and U+0085 are legal inside JSON strings,
+# so `str.splitlines()` would cut valid records apart. The other separators here never are.
+_RECORD_BREAK_RE = re.compile("\r\n|[\n\r\x0b\x0c\x1c-\x1e]")
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+_THINK_OPEN_RE = re.compile(r"[ \t\r\n]*<(think|reasoning|thought)(?:\s[^>]*)?>", re.IGNORECASE)
+_THINK_CLOSE_PATTERNS: dict[str, re.Pattern[str]] = {
+    "think": re.compile(r"</think\s*>", re.IGNORECASE),
+    "reasoning": re.compile(r"</reasoning\s*>", re.IGNORECASE),
+    "thought": re.compile(r"</thought\s*>", re.IGNORECASE),
+}
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _VALID_ESCAPES = frozenset('"\\/bfnrt')
 _WHITESPACE = frozenset(" \t\r\n")
@@ -52,7 +64,7 @@ _TRUNC_PYTHON_PREFIXES: dict[str, str] = {
     "Non": "null",
 }
 
-_PREFERRED_FENCE_LANGS = frozenset({"json", "jsonc", "json5"})
+_PREFERRED_FENCE_LANGS = frozenset({"json", "jsonc", "json5", "jsonl", "ndjson"})
 
 
 def _reject_constant(token: str) -> NoReturn:
@@ -66,6 +78,25 @@ def _strict_json_loads(text: str) -> Any:
         # The stdlib decoder recurses per container; adversarial nesting (e.g. 100k '[')
         # must surface as a clean, unrecoverable result instead of a traceback.
         raise ValueError("Maximum container nesting depth exceeded.") from None
+
+
+def dump_json(value: Any, *, compact: bool = False) -> str:
+    """Serialize as RFC 8259 JSON that always encodes to UTF-8.
+
+    A lone surrogate is legal in JSON as an escape only, so it stays `\\udXXX`.
+    """
+    text = (
+        json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        if compact
+        else json.dumps(value, ensure_ascii=False, indent=2)
+    )
+    return _LONE_SURROGATE_RE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
+
+
+def _drop_half_surrogate(buf: list[str]) -> None:
+    """Remove a high surrogate at the cut: the second half of the emoji was never written."""
+    if len(buf) >= 2 and buf[-2] == "\\u" and 0xD800 <= int(buf[-1], 16) <= 0xDBFF:
+        del buf[-2:]
 
 
 def _peek_past_ws_and_comments(text: str, pos: int) -> int:
@@ -180,15 +211,44 @@ def _find_closing_fence(
     return None
 
 
+def _strip_thinking_blocks(
+    raw: str,
+    pos: int,
+    actions: list[RepairAction],
+) -> tuple[int, str | None]:
+    """Strip leading <think>/<reasoning>/<thought> blocks (JTH009) in linear time."""
+    while pos < len(raw):
+        match = _THINK_OPEN_RE.match(raw, pos)
+        if match is None:
+            break
+        tag = match.group(1).lower()
+        open_token_start = match.start() + (len(match.group(0)) - len(match.group(0).lstrip()))
+        close_m = _THINK_CLOSE_PATTERNS[tag].search(raw, match.end())
+        if close_m is None:
+            return (
+                pos,
+                f"Input ended inside an unclosed <{tag}> reasoning block with no JSON payload.",
+            )
+        actions.append(
+            RepairAction(
+                code="JTH009",
+                description=f"Stripped <{tag}>...</{tag}> reasoning block",
+                offset=open_token_start,
+            )
+        )
+        pos = close_m.end()
+    return pos, None
+
+
 def _extract_payload(
     raw: str,
     actions: list[RepairAction],
     *,
     strict_mode: bool,
-) -> tuple[str, int, bool]:
-    """Strip BOM, unwrap markdown fences, and strip leading conversational prose.
+) -> tuple[str, int, bool, bool, str | None]:
+    """Strip BOM, thinking blocks, markdown fences, and conversational prose.
 
-    Returns `(payload_slice, base_offset, had_fence)`.
+    Returns `(payload_slice, base_offset, had_fence, unclosed_fence, extract_error)`.
     """
     pos = 0
     if raw.startswith("\ufeff"):
@@ -197,6 +257,10 @@ def _extract_payload(
         actions.append(
             RepairAction(code="JTH001", description="Stripped UTF-8 BOM prefix", offset=0)
         )
+
+    pos, think_err = _strip_thinking_blocks(raw, pos, actions)
+    if think_err is not None:
+        return "", pos, False, True, think_err
 
     first_non_ws = _peek_past_ws_and_comments(raw, pos)
     starts_with_container = (
@@ -209,7 +273,7 @@ def _extract_payload(
     chosen_match: re.Match[str] | None = None
     if matches:
         for m in matches:
-            if m.group(2).lower() in _PREFERRED_FENCE_LANGS:
+            if (m.group(2) or "").lower() in _PREFERRED_FENCE_LANGS:
                 chosen_match = m
                 break
         if chosen_match is None:
@@ -260,7 +324,7 @@ def _extract_payload(
                         offset=close_end,
                     )
                 )
-            return raw[body_start:close_start], body_start, True
+            return raw[body_start:close_start], body_start, True, False, None
 
         actions.append(
             RepairAction(
@@ -269,23 +333,23 @@ def _extract_payload(
                 offset=fence_start,
             )
         )
-        return raw[body_start:], body_start, True
+        return raw[body_start:], body_start, True, True, None
 
     body = raw[pos:]
     body_offset = pos
     peek = _peek_past_ws_and_comments(body, 0)
     if peek >= len(body):
-        return body, body_offset, False
+        return body, body_offset, False, False, None
 
     first = body[peek]
     if first in {"{", "["}:
-        return body, body_offset, False
+        return body, body_offset, False, False, None
 
     # Check if input starts directly with a standalone string, number, or literal (no prose)
     if first == '"' or (not strict_mode and first == "'"):
-        return body, body_offset, False
+        return body, body_offset, False, False, None
     if first == "-" or first.isdigit():
-        return body, body_offset, False
+        return body, body_offset, False, False, None
     if first.isalpha():
         tok, after = _read_ident(body, peek)
         after_ws = _peek_past_ws_and_comments(body, after)
@@ -296,7 +360,7 @@ def _extract_payload(
             tok in _TRUNC_LITERAL_PREFIXES or (not strict_mode and tok in _TRUNC_PYTHON_PREFIXES)
         )
         if (is_exact_lit and after_ws >= len(body)) or is_trunc_lit:
-            return body, body_offset, False
+            return body, body_offset, False, False, None
 
     # Scan for the first plausible JSON container ('{' or '[') preceded by prose
     idx = 0
@@ -312,10 +376,10 @@ def _extract_payload(
                         offset=body_offset,
                     )
                 )
-            return body[idx:], body_offset + idx, False
+            return body[idx:], body_offset + idx, False, False, None
         idx += 1
 
-    return body, body_offset, False
+    return body, body_offset, False, False, None
 
 
 @dataclass
@@ -326,6 +390,7 @@ class _Frame:
     comma_idx: int | None = None
     comma_offset: int | None = None
     key_offset: int | None = None
+    drops_before: int = 0
 
 
 class _RepairParser:
@@ -338,17 +403,27 @@ class _RepairParser:
         actions: list[RepairAction],
         *,
         strict_mode: bool,
+        drop_incomplete: bool = False,
+        unclosed_fence: bool = False,
     ) -> None:
         self.src = src
         self.n = len(src)
+        # Where the payload stops: files, editors, and a closing fence add line breaks after a
+        # value that was cut off, and those say nothing about the value being complete.
+        self.content_end = len(src.rstrip("\r\n"))
         self.pos = 0
         self.base_offset = base_offset
         self.actions = actions
         self.strict_mode = strict_mode
+        self.drop_incomplete = drop_incomplete
+        self.unclosed_fence = unclosed_fence
         self.out: list[str] = []
         self.stack: list[_Frame] = []
         self.error: str | None = None
         self.root_is_container = False
+        self.was_truncated = unclosed_fence
+        self.numeric_eof_risk = False
+        self.dropped_incomplete_items = 0
 
     def _abs_offset(self, rel_pos: int | None = None) -> int:
         p = self.pos if rel_pos is None else rel_pos
@@ -430,10 +505,11 @@ class _RepairParser:
 
             if ch == "\\":
                 esc_pos = self.pos
-                if self.pos + 1 >= self.n:
+                if self.pos + 1 >= self.content_end:
                     self.pos = self.n
                     if is_key:
                         return None, True
+                    _drop_half_surrogate(buf)
                     buf.append('"')
                     self.actions.extend(local_actions)
                     self.actions.append(
@@ -455,16 +531,18 @@ class _RepairParser:
                     self.pos += 2
                     continue
                 if nxt == "u":
-                    rem = self.src[self.pos + 2 : self.pos + 6]
+                    rem = self.src[self.pos + 2 : min(self.pos + 6, self.content_end)]
                     if len(rem) == 4 and all(c in _HEX_DIGITS for c in rem):
                         buf.append("\\u")
                         buf.append(rem)
                         self.pos += 6
                         continue
-                    if self.pos + 2 + len(rem) >= self.n and all(c in _HEX_DIGITS for c in rem):
+                    at_end = self.pos + 2 + len(rem) >= self.content_end
+                    if at_end and all(c in _HEX_DIGITS for c in rem):
                         self.pos = self.n
                         if is_key:
                             return None, True
+                        _drop_half_surrogate(buf)
                         buf.append('"')
                         self.actions.extend(local_actions)
                         self.actions.append(
@@ -501,8 +579,10 @@ class _RepairParser:
                     continue
 
                 buf.append("\\\\")
-                buf.append(nxt)
-                self.pos += 2
+                self.pos += 1
+                if ord(nxt) >= 0x20:  # a raw control character still needs its own escape
+                    buf.append(nxt)
+                    self.pos += 1
                 local_actions.append(
                     RepairAction(
                         code="JTH005",
@@ -514,7 +594,7 @@ class _RepairParser:
 
             code_pt = ord(ch)
             if code_pt < 0x20:
-                if ch in ("\r", "\n") and self.src[self.pos :].strip("\r\n") == "":
+                if self.pos >= self.content_end:
                     # Trailing file newline right at EOF of an unterminated string: do not escape
                     self.pos = self.n
                     break
@@ -536,6 +616,7 @@ class _RepairParser:
         # Reached EOF without closing quote
         if is_key:
             return None, True
+        _drop_half_surrogate(buf)
         buf.append('"')
         self.actions.extend(local_actions)
         self.actions.append(
@@ -601,6 +682,9 @@ class _RepairParser:
             if self.pos == frac_start:
                 # Trailing decimal with no fraction digits (e.g., "12.")
                 if self.pos >= self.n or self.src[self.pos] in _DELIMITERS:
+                    self.was_truncated = True
+                    if self.pos >= self.content_end:
+                        self.numeric_eof_risk = True
                     self.actions.append(
                         RepairAction(
                             code="JTH006",
@@ -624,6 +708,9 @@ class _RepairParser:
                 self.pos += 1
             if self.pos == exp_digits_start:
                 if self.pos >= self.n or self.src[self.pos] in _DELIMITERS:
+                    self.was_truncated = True
+                    if self.pos >= self.content_end:
+                        self.numeric_eof_risk = True
                     self.actions.append(
                         RepairAction(
                             code="JTH006",
@@ -640,20 +727,24 @@ class _RepairParser:
             self.error = "Unexpected trailing identifier characters after number."
             return None, False
 
+        if self.pos >= self.content_end and (self.stack or self.unclosed_fence):
+            self.was_truncated = True
+            self.numeric_eof_risk = True
+
         return self.src[start:num_end], False
 
-    def _scan_identifier_value(self) -> str | None:
+    def _scan_identifier_value(self) -> tuple[str | None, bool]:
         start = self.pos
         tok, end = _read_ident(self.src, start)
         self.pos = end
 
         if tok in {"true", "false", "null"}:
-            return tok
+            return tok, False
 
         if tok in _NON_JSON_LITERALS:
             if self.strict_mode:
                 self.error = f"Non-JSON literal '{tok}' is disallowed in strict mode."
-                return None
+                return None, False
             mapped = _NON_JSON_LITERALS[tok]
             self.actions.append(
                 RepairAction(
@@ -662,11 +753,12 @@ class _RepairParser:
                     offset=self._abs_offset(start),
                 )
             )
-            return mapped
+            return mapped, False
 
         peek_after = _peek_past_ws_and_comments(self.src, self.pos)
         if peek_after >= self.n:
             if tok in _TRUNC_LITERAL_PREFIXES:
+                self.was_truncated = True
                 mapped = _TRUNC_LITERAL_PREFIXES[tok]
                 self.actions.append(
                     RepairAction(
@@ -675,8 +767,9 @@ class _RepairParser:
                         offset=self._abs_offset(start),
                     )
                 )
-                return mapped
+                return mapped, True
             if not self.strict_mode and tok in _TRUNC_PYTHON_PREFIXES:
+                self.was_truncated = True
                 mapped = _TRUNC_PYTHON_PREFIXES[tok]
                 self.actions.append(
                     RepairAction(
@@ -685,13 +778,14 @@ class _RepairParser:
                         offset=self._abs_offset(start),
                     )
                 )
-                return mapped
+                return mapped, True
 
         self.error = "Unrecognized bare identifier in JSON value position."
-        return None
+        return None, False
 
     def _handle_incomplete_value_drop(self, start_pos: int, reason: str) -> bool:
         """Drop a dangling incomplete value inside a container, or fail at root."""
+        self.was_truncated = True
         if not self.stack:
             self.error = reason
             return False
@@ -708,6 +802,8 @@ class _RepairParser:
                 else "COMMA_OR_END"
             )
         )
+        if self.drop_incomplete:
+            self.dropped_incomplete_items += 1
         self.actions.append(
             RepairAction(
                 code="JTH006",
@@ -733,7 +829,14 @@ class _RepairParser:
             if not self.stack:
                 self.root_is_container = True
             self.out.append("{")
-            self.stack.append(_Frame(kind="{", state="KEY_OR_END", entry_start_idx=len(self.out)))
+            self.stack.append(
+                _Frame(
+                    kind="{",
+                    state="KEY_OR_END",
+                    entry_start_idx=len(self.out),
+                    drops_before=self.dropped_incomplete_items,
+                )
+            )
             return True
 
         if ch == "[":
@@ -744,12 +847,26 @@ class _RepairParser:
             if not self.stack:
                 self.root_is_container = True
             self.out.append("[")
-            self.stack.append(_Frame(kind="[", state="VAL_OR_END", entry_start_idx=len(self.out)))
+            self.stack.append(
+                _Frame(
+                    kind="[",
+                    state="VAL_OR_END",
+                    entry_start_idx=len(self.out),
+                    drops_before=self.dropped_incomplete_items,
+                )
+            )
             return True
 
         if ch == '"':
-            token, _ = self._scan_string(quote='"', is_key=False)
+            str_start = self.pos
+            token, unterminated = self._scan_string(quote='"', is_key=False)
             assert token is not None
+            if unterminated:
+                self.was_truncated = True
+                if self.drop_incomplete and self.stack:
+                    return self._handle_incomplete_value_drop(
+                        str_start, "Dropped truncated trailing string item"
+                    )
             self.out.append(token)
             self._mark_value_complete()
             return True
@@ -758,8 +875,15 @@ class _RepairParser:
             if self.strict_mode:
                 self.error = "Single-quoted strings are disallowed in strict mode."
                 return False
-            token, _ = self._scan_string(quote="'", is_key=False)
+            str_start = self.pos
+            token, unterminated = self._scan_string(quote="'", is_key=False)
             assert token is not None
+            if unterminated:
+                self.was_truncated = True
+                if self.drop_incomplete and self.stack:
+                    return self._handle_incomplete_value_drop(
+                        str_start, "Dropped truncated trailing string item"
+                    )
             self.out.append(token)
             self._mark_value_complete()
             return True
@@ -773,20 +897,36 @@ class _RepairParser:
                 )
             if num_tok is None:
                 return False
+            # The risk flag is only ever set by a number that touches the end of the payload.
+            if self.drop_incomplete and self.stack and self.numeric_eof_risk:
+                return self._handle_incomplete_value_drop(
+                    num_start, "Dropped truncated trailing numeric item at EOF"
+                )
             self.out.append(num_tok)
             self._mark_value_complete()
             return True
 
         if ch.isalpha():
-            lit_tok = self._scan_identifier_value()
+            lit_start = self.pos
+            lit_tok, was_trunc_lit = self._scan_identifier_value()
             if lit_tok is None:
                 return False
+            if self.drop_incomplete and self.stack and was_trunc_lit:
+                return self._handle_incomplete_value_drop(
+                    lit_start, "Dropped truncated trailing literal item"
+                )
             self.out.append(lit_tok)
             self._mark_value_complete()
             return True
 
         self.error = "Unexpected token while expecting a JSON value."
         return False
+
+    def _note_missing_value(self) -> None:
+        """A key without its value is lost content, even when the object itself is closed."""
+        self.was_truncated = True
+        if self.drop_incomplete:
+            self.dropped_incomplete_items += 1
 
     def _mark_value_complete(self) -> None:
         if self.stack:
@@ -808,6 +948,33 @@ class _RepairParser:
 
     def _unwind_unclosed_containers(self) -> None:
         eof_offset = self._abs_offset(self.n)
+        if self.stack:
+            self.was_truncated = True
+
+        # Under --drop-incomplete, discard any unclosed trailing element inside an open array
+        # (e.g., `{"items": [{"id": 1}, {"id": 2, "na` -> `{"items": [{"id": 1}]}`).
+        if self.drop_incomplete and len(self.stack) >= 2:
+            for arr_idx in range(len(self.stack) - 1):
+                if self.stack[arr_idx].kind == "[":
+                    arr_frame = self.stack[arr_idx]
+                    child_frame = self.stack[arr_idx + 1]
+                    del self.out[arr_frame.entry_start_idx :]
+                    del self.stack[arr_idx + 1 :]
+                    arr_frame.comma_idx = None
+                    arr_frame.comma_offset = None
+                    arr_frame.state = (
+                        "VAL_OR_END" if self.out and self.out[-1] == "[" else "COMMA_OR_END"
+                    )
+                    self.dropped_incomplete_items = child_frame.drops_before + 1
+                    self.actions.append(
+                        RepairAction(
+                            code="JTH006",
+                            description="Dropped incomplete trailing array element",
+                            offset=eof_offset,
+                        )
+                    )
+                    break
+
         while self.stack:
             top = self.stack[-1]
             if top.kind == "{":
@@ -822,6 +989,8 @@ class _RepairParser:
                     )
                 elif top.state == "AFTER_KEY":
                     del self.out[top.entry_start_idx :]
+                    if self.drop_incomplete:
+                        self.dropped_incomplete_items += 1
                     self.actions.append(
                         RepairAction(
                             code="JTH006",
@@ -831,6 +1000,8 @@ class _RepairParser:
                     )
                 elif top.state == "VALUE":
                     del self.out[top.entry_start_idx :]
+                    if self.drop_incomplete:
+                        self.dropped_incomplete_items += 1
                     self.actions.append(
                         RepairAction(
                             code="JTH006",
@@ -907,10 +1078,13 @@ class _RepairParser:
                         key_start_abs = self._abs_offset()
                         key_tok, unterminated = self._scan_string(quote=ch, is_key=True)
                         if unterminated or key_tok is None:
+                            self.was_truncated = True
                             del self.out[top.entry_start_idx :]
                             top.comma_idx = None
                             top.comma_offset = None
                             top.state = "COMMA_OR_END"
+                            if self.drop_incomplete:
+                                self.dropped_incomplete_items += 1
                             self.actions.append(
                                 RepairAction(
                                     code="JTH006",
@@ -941,6 +1115,7 @@ class _RepairParser:
                         top.state = "VALUE"
                         continue
                     if ch == "}":
+                        self._note_missing_value()
                         del self.out[top.entry_start_idx :]
                         self.actions.append(
                             RepairAction(
@@ -961,6 +1136,7 @@ class _RepairParser:
 
                 if top.state == "VALUE":
                     if ch == "}":
+                        self._note_missing_value()
                         del self.out[top.entry_start_idx :]
                         self.actions.append(
                             RepairAction(
@@ -1071,17 +1247,27 @@ class _RepairParser:
         return "".join(self.out)
 
 
-def heal_json(raw: str, *, strict_mode: bool = False) -> HealResult:
+def heal_json(
+    raw: str,
+    *,
+    strict_mode: bool = False,
+    fail_on_truncation: bool = False,
+    drop_incomplete: bool = False,
+) -> HealResult:
     """Deterministically repair truncated, fenced, or slightly non-standard JSON text.
 
     Args:
         raw: Input text potentially containing truncated or markdown-wrapped JSON.
         strict_mode: When True, disables JTH008 non-JSON syntax conversions
-            (Python/JS literals and single-quoted strings) while keeping structural
-            truncation, BOM/prose, fence, comment, and trailing-comma repairs.
+            (Python/JS literals and single-quoted strings).
+        fail_on_truncation: When True, permits syntax-only repairs (BOM/prose, closed fences,
+            comments, trailing commas, JTH008, JTH009 thinking tags) while rejecting any
+            truncated payload (unclosed containers/strings, cut-off numbers, unclosed fences).
+        drop_incomplete: When True, prunes partially-truncated trailing array elements or
+            trailing key/value items instead of keeping half-written values.
 
     Returns:
-        HealResult containing validity flags, repaired JSON text, parsed value,
+        HealResult containing validity & truncation flags, repaired JSON text, parsed value,
         ordered RepairAction tuple, and redacted error details when unrecoverable.
     """
     if not raw.strip():
@@ -1108,13 +1294,42 @@ def heal_json(raw: str, *, strict_mode: bool = False) -> HealResult:
                 data=parsed,
                 actions=(),
                 error=None,
+                was_truncated=False,
+                truncation_risk="none",
+                dropped_incomplete_items=0,
             )
 
     actions: list[RepairAction] = []
-    payload, base_offset, _ = _extract_payload(raw, actions, strict_mode=strict_mode)
+    payload, base_offset, _had_fence, unclosed_fence, extract_err = _extract_payload(
+        raw, actions, strict_mode=strict_mode
+    )
+    if extract_err is not None:
+        return HealResult(
+            ok=False,
+            was_valid=False,
+            healed_text=None,
+            data=None,
+            actions=tuple(actions),
+            error=redact_text(extract_err),
+            was_truncated=True,
+            truncation_risk="structural",
+            dropped_incomplete_items=0,
+        )
 
-    parser = _RepairParser(payload, base_offset, actions, strict_mode=strict_mode)
+    parser = _RepairParser(
+        payload,
+        base_offset,
+        actions,
+        strict_mode=strict_mode,
+        drop_incomplete=drop_incomplete,
+        unclosed_fence=unclosed_fence,
+    )
     candidate = parser.parse()
+    trunc_risk = (
+        "numeric-eof"
+        if parser.numeric_eof_risk
+        else ("structural" if parser.was_truncated else "none")
+    )
     if candidate is None:
         return HealResult(
             ok=False,
@@ -1123,6 +1338,25 @@ def heal_json(raw: str, *, strict_mode: bool = False) -> HealResult:
             data=None,
             actions=tuple(actions),
             error=redact_text(parser.error or "Input cannot be repaired into valid JSON."),
+            was_truncated=parser.was_truncated,
+            truncation_risk=trunc_risk,
+            dropped_incomplete_items=parser.dropped_incomplete_items,
+        )
+
+    if fail_on_truncation and parser.was_truncated:
+        return HealResult(
+            ok=False,
+            was_valid=False,
+            healed_text=None,
+            data=None,
+            actions=tuple(actions),
+            error=(
+                "Refused to repair truncated JSON payload under --fail-on-truncation "
+                f"(truncation_risk={trunc_risk})."
+            ),
+            was_truncated=True,
+            truncation_risk=trunc_risk,
+            dropped_incomplete_items=0,
         )
 
     try:
@@ -1135,9 +1369,12 @@ def heal_json(raw: str, *, strict_mode: bool = False) -> HealResult:
             data=None,
             actions=tuple(actions),
             error="Repaired candidate failed strict RFC 8259 JSON verification.",
+            was_truncated=parser.was_truncated,
+            truncation_risk=trunc_risk,
+            dropped_incomplete_items=parser.dropped_incomplete_items,
         )
 
-    healed_text = json.dumps(data, ensure_ascii=False, indent=2)
+    healed_text = dump_json(data)
     return HealResult(
         ok=True,
         was_valid=len(actions) == 0,
@@ -1145,12 +1382,166 @@ def heal_json(raw: str, *, strict_mode: bool = False) -> HealResult:
         data=data,
         actions=tuple(actions),
         error=None,
+        was_truncated=parser.was_truncated,
+        truncation_risk=trunc_risk,
+        dropped_incomplete_items=parser.dropped_incomplete_items,
     )
 
 
-def loads_healed(raw: str, *, strict_mode: bool = False) -> Any:
+def heal_jsonl(
+    raw: str,
+    *,
+    strict_mode: bool = False,
+    fail_on_truncation: bool = False,
+    drop_incomplete: bool = False,
+) -> JsonlHealResult:
+    """Deterministically repair streaming NDJSON / JSON Lines payloads line-by-line."""
+    if not raw.strip():
+        return JsonlHealResult(
+            ok=False,
+            lines_total=0,
+            lines_valid=0,
+            lines_healed=0,
+            lines_truncated=0,
+            lines_failed=0,
+            results=(),
+            error="Input is empty or contains no JSONL lines.",
+        )
+
+    wrapper_actions: list[RepairAction] = []
+    pos = 0
+    if raw.startswith("\ufeff"):
+        while pos < len(raw) and raw[pos] == "\ufeff":
+            pos += 1
+        wrapper_actions.append(
+            RepairAction(code="JTH001", description="Stripped UTF-8 BOM prefix", offset=0)
+        )
+
+    pos, think_err = _strip_thinking_blocks(raw, pos, wrapper_actions)
+    if think_err is not None:
+        return JsonlHealResult(
+            ok=False,
+            lines_total=0,
+            lines_valid=0,
+            lines_healed=0,
+            lines_truncated=0,
+            lines_failed=1,
+            results=(),
+            error=redact_text(think_err),
+            wrapper_actions=tuple(wrapper_actions),
+            was_truncated=True,
+        )
+
+    body = raw[pos:]
+    unclosed_fence = False
+    # Unwrap an outer Markdown fence if the entire NDJSON stream was fenced.
+    # In JSONL each record is single-line, so a closing fence line at the end always
+    # closes the block even when the final record itself has an unterminated string.
+    stripped_body = body.lstrip()
+    fence_m = _OPEN_FENCE_RE.match(stripped_body)
+    if fence_m is not None:
+        fence_tok = fence_m.group(1)
+        fence_ch = fence_tok[0]
+        fence_len = len(fence_tok)
+        raw_lines = _RECORD_BREAK_RE.split(stripped_body[fence_m.end() :])
+        while raw_lines and not raw_lines[-1].strip():
+            raw_lines.pop()
+        closing = [
+            i
+            for i, ln in enumerate(raw_lines)
+            if len(ln.strip()) >= fence_len and set(ln.strip()) == {fence_ch}
+        ]
+        unclosed_fence = not closing
+        if closing and closing[-1] == len(raw_lines) - 1:
+            raw_lines.pop()
+        body = "\n".join(raw_lines)
+        wrapper_actions.append(
+            RepairAction(
+                code="JTH002",
+                description=(
+                    "Unwrapped unclosed markdown code fence"
+                    if unclosed_fence
+                    else "Unwrapped markdown code fence"
+                ),
+                offset=len(raw) - len(stripped_body),
+            )
+        )
+
+    non_empty_lines = [ln for ln in _RECORD_BREAK_RE.split(body) if ln.strip()]
+    if not non_empty_lines:
+        return JsonlHealResult(
+            ok=False,
+            lines_total=0,
+            lines_valid=0,
+            lines_healed=0,
+            lines_truncated=0,
+            lines_failed=0,
+            results=(),
+            error="Input contains no JSONL records after unwrapping.",
+            wrapper_actions=tuple(wrapper_actions),
+            was_truncated=unclosed_fence,
+        )
+
+    results: list[HealResult] = []
+    lines_valid = 0
+    lines_healed = 0
+    lines_truncated = 0
+    lines_failed = 0
+
+    for line in non_empty_lines:
+        res = heal_json(
+            line,
+            strict_mode=strict_mode,
+            fail_on_truncation=fail_on_truncation,
+            drop_incomplete=drop_incomplete,
+        )
+        results.append(res)
+        if res.was_truncated:
+            lines_truncated += 1
+        if not res.ok:
+            lines_failed += 1
+        elif res.was_valid:
+            lines_valid += 1
+        else:
+            lines_healed += 1
+
+    error: str | None = None
+    if lines_failed:
+        error = f"{lines_failed} JSONL line(s) could not be repaired."
+    elif unclosed_fence and fail_on_truncation:
+        error = (
+            "Refused to repair truncated JSONL payload under --fail-on-truncation "
+            "(unclosed markdown code fence)."
+        )
+
+    return JsonlHealResult(
+        ok=error is None,
+        lines_total=len(results),
+        lines_valid=lines_valid,
+        lines_healed=lines_healed,
+        lines_truncated=lines_truncated,
+        lines_failed=lines_failed,
+        results=tuple(results),
+        error=error,
+        wrapper_actions=tuple(wrapper_actions),
+        was_truncated=unclosed_fence or lines_truncated > 0,
+    )
+
+
+def loads_healed(
+    raw: str,
+    *,
+    strict_mode: bool = False,
+    fail_on_truncation: bool = False,
+    drop_incomplete: bool = False,
+) -> Any:
     """Repair JSON text and return the parsed Python value, or raise HealError."""
-    result = heal_json(raw, strict_mode=strict_mode)
+    result = heal_json(
+        raw,
+        strict_mode=strict_mode,
+        fail_on_truncation=fail_on_truncation,
+        drop_incomplete=drop_incomplete,
+    )
     if not result.ok:
         raise HealError(result.error or "Unable to heal JSON input.")
     return result.data

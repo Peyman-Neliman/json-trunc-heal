@@ -262,5 +262,5 @@ def test_unrecoverable_inputs_never_silently_guess(bad_input: str) -> None:
         loads_healed(bad_input)
 
 
-def test_rules_registry_has_jth001_to_jth008() -> None:
-    assert [r.code for r in RULES] == [f"JTH00{i}" for i in range(1, 9)]
+def test_rules_registry_has_jth001_to_jth009() -> None:
+    assert [r.code for r in RULES] == [f"JTH00{i}" for i in range(1, 10)]

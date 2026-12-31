@@ -28,12 +28,12 @@ def test_version_and_help_and_rules(capsys: pytest.CaptureFixture[str]) -> None:
 
     assert main(["rules"]) == int(ExitCode.OK)
     table_out = capsys.readouterr().out
-    assert "JTH001" in table_out and "JTH008" in table_out
+    assert "JTH001" in table_out and "JTH009" in table_out
 
     assert main(["rules", "--json"]) == int(ExitCode.OK)
     rules_payload = json.loads(capsys.readouterr().out)
     assert rules_payload["schema_version"] == "1.0"
-    assert len(rules_payload["rules"]) == 8
+    assert len(rules_payload["rules"]) == 9
 
 
 def test_heal_examples_all_formats_and_check(capsys: pytest.CaptureFixture[str]) -> None:

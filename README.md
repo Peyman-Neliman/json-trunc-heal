@@ -66,6 +66,15 @@ Get-Content examples/valid_payload.json -Raw | json-trunc-heal heal - --check --
 # Disallow Python/JS syntax coercions (JTH008) or scrub secrets from emitted payloads
 json-trunc-heal heal output.txt --strict
 json-trunc-heal heal output.txt --redact-secrets
+
+# Reject truncated payloads (e.g. cut-off numbers like 12500 -> 125) while allowing syntax-only fixes
+json-trunc-heal heal output.txt --fail-on-truncation --report
+
+# Streaming previews: drop partially-truncated trailing array items instead of half-written objects
+json-trunc-heal heal examples/truncated_llm_output.txt --drop-incomplete --compact
+
+# Repair streaming NDJSON / JSON Lines responses line-by-line (handles <think> and fences)
+json-trunc-heal heal stream.jsonl --jsonl --format table
 ```
 
 ### Python Library API
@@ -108,7 +117,7 @@ json-trunc-heal heal examples/truncated_llm_output.txt --format table
 
 <!-- verify-cli: heal examples/truncated_llm_output.txt --format table -->
 ```text
-json-trunc-heal v0.1.1 | source=examples/truncated_llm_output.txt | status=REPAIRED | repairs=9
+json-trunc-heal v0.2.0 | source=examples/truncated_llm_output.txt | status=REPAIRED | repairs=9
 ------------------------------------------------------------------------------
 RULE      OFFSET  ACTION
 ------------------------------------------------------------------------------
@@ -136,7 +145,18 @@ json-trunc-heal heal examples/truncated_llm_output.txt --compact
 {"service":"billing-api","healthy":true,"items":[{"id":1,"tags":["p1","latency"]},{"id":2,"note":"Timeout after retrying upstream gatew"}]}
 ```
 
-### 3. Deterministic Repair Rules (`rules`)
+### 3. Drop Incomplete Trailing Array Items (`heal --drop-incomplete --compact`, `exit 0`)
+
+```powershell
+json-trunc-heal heal examples/truncated_llm_output.txt --drop-incomplete --compact
+```
+
+<!-- verify-cli: heal examples/truncated_llm_output.txt --drop-incomplete --compact -->
+```json
+{"service":"billing-api","healthy":true,"items":[{"id":1,"tags":["p1","latency"]}]}
+```
+
+### 4. Deterministic Repair Rules (`rules`)
 
 ```powershell
 json-trunc-heal rules
@@ -154,6 +174,7 @@ JTH005    repair-truncated-string         Close unterminated strings and fix dan
 JTH006    repair-truncated-kv-or-literal  Drop dangling keys and complete truncated literals or numeric tails.
 JTH007    close-unbalanced-containers     Close unclosed nested objects '{' and arrays '[' in exact LIFO order.
 JTH008    normalize-non-json-tokens       Convert Python/JS literals and single-quoted strings to strict JSON.
+JTH009    strip-thinking-tags             Strip reasoning/thinking blocks (<think>, <reasoning>, <thought>) before JSON.
 ```
 
 ---
@@ -162,14 +183,14 @@ JTH008    normalize-non-json-tokens       Convert Python/JS literals and single-
 
 - **Strictly offline & read-only:** Never modifies input files, never makes network calls, and never executes user-supplied input.
 - **Home-path & secret redaction:** Diagnostic tables, `--format report-json` / `--report`, and stderr errors never echo raw payload secrets and automatically redact user home paths (`C:\Users\<name>`, `/home/<name>`) and sensitive token patterns (`KEY`, `TOKEN`, `SECRET`, `PASS`, `AUTH`, `CREDENTIAL`, `BEARER`, `PRIVATE`, `DSN`, `WEBHOOK`, `COOKIE`). Pass `--redact-secrets` to also redact sensitive values inside the emitted JSON payload. See [`SECURITY.md`](SECURITY.md).
-- **Honest limitations:** `json-trunc-heal` deterministically repairs truncation and common LLM syntax drift without inventing missing field values (dangling keys such as `"field":` are pruned rather than fabricated, and inputs with zero JSON structure or mismatched brackets return `ok=False` / exit `1`). File/stdin reads are bounded to 10 MiB and nesting depth is capped at 512.
+- **Honest limitations:** `json-trunc-heal` deterministically repairs truncation and common LLM syntax drift without inventing missing field values (dangling keys such as `"field":` are pruned rather than fabricated, and inputs with zero JSON structure or mismatched brackets return `ok=False` / exit `1`). File/stdin reads are bounded to 5 MiB and nesting depth is capped at 512.
 
 ---
 
 ## Roadmap to `v1.0.0`
 
 - **`v0.1.0`:** Core `heal_json` / `loads_healed` library API, `heal` / `rules` / `version` CLI, rules `JTH001`–`JTH008`, `--strict`, `--check`, `--redact-secrets`, and schema-versioned `report-json` output.
-- **`v0.2.0`:** Streaming NDJSON / JSONL chunk healer (`--jsonl`) and optional unquoted JS identifier key mode (`--allow-unquoted-keys`).
+- **`v0.2.0`:** Truncation vs. syntax-only safety (`was_truncated`, `truncation_risk: none|structural|numeric-eof`, `--fail-on-truncation`), `--drop-incomplete` pruning for partial trailing array items/fields, `JTH009` reasoning-tag stripping (`<think>`/`<reasoning>`/`<thought>`), streaming JSONL repair (`--jsonl` / `heal_jsonl()`), and Policy P1 hardening.
 - **`v0.5.0`:** Optional schema-guided drop/keep policies for partial array items and batch directory inspection mode.
 - **`v1.0.0`:** Stabilized `schema_version: "1.0"` diagnostic report contract and long-term SemVer guarantee.
 

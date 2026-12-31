@@ -1,6 +1,6 @@
 # json-trunc-heal
 
-> Deterministic, zero-dependency Python CLI and library repairing truncated or markdown-fenced LLM JSON outputs with structured character-offset repair reports (`JTH001`-`JTH008`, offline, read-only, MIT).
+> Deterministic, zero-dependency Python CLI and library for repairing LLM JSON/JSONL outputs with truncation-risk guards (`--fail-on-truncation`, `--drop-incomplete`), `<think>` stripping (`JTH009`), and structured reports (`JTH001`-`JTH009`, offline, MIT).
 
 ## Install & Run (Official PyPI Only)
 
@@ -11,21 +11,22 @@
 ## Common Agent Commands
 
 ```bash
-# Repair truncated/fenced LLM output and print valid JSON
+# Repair truncated/fenced/<think>-wrapped LLM output and print valid JSON
 json-trunc-heal heal output.txt --compact
 
-# Emit structured JSON repair report (actions JTH001-JTH008 + offsets)
-json-trunc-heal heal output.txt --report
+# Safe schema-gate mode: allow syntax-only fixes, reject truncated/cut-off payloads
+json-trunc-heal heal output.txt --fail-on-truncation --report
 
-# Validate cleanly in CI (exit 1 if repairs were required)
-json-trunc-heal heal output.txt --check --format table
+# Streaming previews: drop partial trailing array items or repair JSONL streams
+json-trunc-heal heal output.txt --drop-incomplete --compact
+json-trunc-heal heal stream.jsonl --jsonl --report
 ```
 
 ## Python API
 
 ```python
-from json_trunc_heal import heal_json, loads_healed
-result = heal_json(raw_llm_text)
+from json_trunc_heal import heal_json, heal_jsonl, loads_healed
+result = heal_json(raw_llm_text, fail_on_truncation=True)
 ```
 
 ## Exit Codes
